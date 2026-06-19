@@ -1,0 +1,19 @@
+network:
+  analysis_window: 2.0
+
+security_profiles:
+  strict:
+    packet_limit: 10
+    port_scan_limit: 5
+  moderate:
+    packet_limit: 50
+    port_scan_limit: 15
+  lenient:
+    packet_limit: 200
+    port_scan_limit: 50
+
+active_profile : "moderate"
+
+database:
+  file_name: "netshield_logs.db"
+

@@ -1,0 +1,161 @@
+from scapy.all import sniff, IP, ICMP, TCP
+import subprocess 
+import socket
+import atexit
+import time
+import sqlite3
+import datetime
+import yaml
+import sys
+
+
+
+def load_config():
+    try:
+        with open('config.yaml', 'r') as file:
+            return yaml.safe_load(file)
+    except FileNotFoundError:
+        print("[ERROR] config.yaml not found!")
+        sys.exit(1)
+
+
+config = load_config()
+
+
+WINDOW_SECONDS = config['network']['analysis_window']
+ACTIVE_PROFILE = config['active_profile']
+PACKET_LIMIT = config['security_profiles'][ACTIVE_PROFILE]['packet_limit']
+DB_FILE = config['database']['file_name']
+PORT_SCAN_LIMIT = config['security_profiles'][ACTIVE_PROFILE]['port_scan_limit']
+
+
+print(f"[*] loaded profile: {ACTIVE_PROFILE.upper()} (Limit: {PACKET_LIMIT} packets/{WINDOW_SECONDS}s)")
+
+
+def init_db():
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute('''
+                CREATE TABLE IF NOT EXISTS alerts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT,
+                    ip_source TEXT,
+                    attack_type TEXT,
+                    packet_count INTEGER
+                )
+            ''')
+    
+
+    conn.commit()
+    conn.close()
+
+
+
+def log_attack_to_db(ip_src, attack_type, count):
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    cursor.execute(''' 
+        INSERT INTO alerts (timestamp, ip_source, attack_type, packet_count)
+        VALUES (?, ?, ?, ?)
+    ''', (now, ip_src, attack_type, count))
+    conn.commit()
+    conn.close()
+
+
+
+init_db()
+
+def get_my_ip():
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return "127.0.0.1"
+    
+
+my_ip = "192.168.56.101"
+
+print(f"[DEBUG] Protecting IP: {my_ip}")
+
+blocked_ips = set()
+traffic_stats = {}
+window_start = time.time()
+
+
+def process_packet(packet):
+    global window_start, traffic_stats
+    if IP in packet:
+        ip_src = packet[IP].src
+        ip_dst = packet[IP].dst
+        if ip_dst == my_ip:
+            if ip_src in blocked_ips:
+                return
+            
+            if ip_src not in traffic_stats:
+                traffic_stats[ip_src] = {'icmp_count': 0, 'tcp_ports': set()}
+                
+            if ICMP in packet:
+                traffic_stats[ip_src]['icmp_count'] += 1
+            elif TCP in packet:
+                dst_port = packet[TCP].dport
+                traffic_stats[ip_src]['tcp_ports'].add(dst_port)
+            current_time = time.time()
+            if current_time - window_start >= WINDOW_SECONDS:
+                print(f"\n[*] Analyzing {WINDOW_SECONDS} second Window...")
+                for ip, stats in list(traffic_stats.items()):
+                    pings = stats['icmp_count']
+                    ports_scanned = len(stats['tcp_ports'])
+                    print(f"    [{ip}] sent {pings} pings and touched {ports_scanned} TCP ports.")
+                    # Use standard 'if' for both so we don't miss simultaneous attacks
+                    attack_detected = False
+                    
+                    if pings > PACKET_LIMIT:
+                        print(f"[THREAT DETECTED] ICMP flood from {ip}")
+                        log_attack_to_db(ip, "ICMP_flood", pings)
+                        attack_detected = True
+                    if ports_scanned > PORT_SCAN_LIMIT:
+                        print(f"[THREAT DETECTED] TCP port scan from {ip}")
+                        log_attack_to_db(ip, "tcp_port_scan", ports_scanned)
+                        attack_detected = True
+                    if attack_detected:
+                        block_ip(ip)
+                traffic_stats.clear()
+                window_start = current_time
+
+
+def block_ip(ip_address):
+    if ip_address == my_ip or ip_address in blocked_ips:
+        return
+    
+    print(f"[ACTION]: Blocking malicious IP {ip_address}")
+    subprocess.run(["iptables", "-A", "INPUT", "-s", ip_address, "-j", "DROP"], check=True)
+    blocked_ips.add(ip_address)
+
+    print(f"[SUCCESS] {ip_address} is blocked now!")
+
+print("netshield activating, listening")
+print("press Ctrl+C to stop.")
+
+
+def cleanup_on_exit():
+    print("\n[INFO] netshield stopped. Executing cleanup...")
+    if len(blocked_ips) > 0:
+        try:
+            choice = input(f"Do you want to unblock the {len(blocked_ips)} blocked IPS? (y/n): ")
+            if choice.lower() == 'y':
+                for ip in blocked_ips:
+                    print(f"[CLEANUP] Unblocking {ip}...")
+                    subprocess.run(["iptables", "-D", "INPUT", "-s", ip, "-j", "DROP"], check=True)
+                print("All IPs unblocked.")
+            else:
+                print("IPs are still blocked. Rules remain active.")
+        except Exception as e:
+            print("\n[WARNING] Input interrupted. Leaving rules active.")
+    else:
+        print("[INFO] No IPs were blocked during this session.")
+atexit.register(cleanup_on_exit)
+sniff(filter="icmp or tcp", prn=process_packet, store=False)
